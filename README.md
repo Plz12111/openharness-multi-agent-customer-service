@@ -46,3 +46,7 @@ API 文档位于 `http://127.0.0.1:8000/docs`。
 ```
 
 `agents.supervisor.create_supervisor_graph` 作为旧调用方的兼容别名保留，新代码应使用 `agents.harness.create_agent_harness`。
+
+## 开源许可
+
+本项目基于 [MIT License](LICENSE) 开源。
