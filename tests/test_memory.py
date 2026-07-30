@@ -348,19 +348,19 @@ class TestLongTermMemory:
         assert len(chunks) == 1  # 三段都小于500，合并为一块
 
     def test_chunk_text_large_split(self):
-        """文本分块：长文本被切分"""
+        """文本分块：超过token预算的长文本被切分"""
         from memory.long_term import LongTermMemory
 
-        # 创建一个超过chunk_size的长文本
-        text = "A" * 600 + "\n\n" + "B" * 600
-        chunks = LongTermMemory._chunk_text(text, chunk_size=512, overlap=100)
+        text = "这是需要按语义切分的知识库句子。" * 300
+        chunks = LongTermMemory._chunk_text(text, chunk_size=128, overlap=24)
         assert len(chunks) >= 2
+        assert all(len(LongTermMemory._encode(chunk)) <= 128 for chunk in chunks)
 
     def test_chunk_text_empty(self):
-        """文本分块：空文本返回包含空字符串的列表（兜底切片行为）"""
+        """文本分块：空文本不生成无效chunk"""
         from memory.long_term import LongTermMemory
         chunks = LongTermMemory._chunk_text("", chunk_size=512)
-        assert chunks == [""]
+        assert chunks == []
 
     def test_chunk_text_single_paragraph(self):
         """文本分块：单段落"""
@@ -398,3 +398,78 @@ class TestLongTermMemory:
         id1 = long_term_memory.add_document("内容A")
         id2 = long_term_memory.add_document("内容B")
         assert id1 != id2
+
+    def test_search_applies_score_threshold(self):
+        """低于召回阈值的向量结果被过滤"""
+        from memory.long_term import LongTermMemory
+
+        memory = LongTermMemory(score_threshold=0.6)
+        memory.add_document("理财产品收益率说明", source="product.md")
+        memory.add_document("员工食堂本周菜单", source="menu.md")
+
+        assert memory.search("完全不相关的天气预报") == []
+        results = memory.search("理财产品收益率")
+        assert results
+        assert all(result["score"] >= 0.6 for result in results)
+
+    def test_semantic_embeddings_recall_synonym(self):
+        """注入的语义embedding能够召回没有字面重合的同义表达"""
+        from memory.long_term import LongTermMemory
+
+        class FakeSemanticEmbeddings:
+            @staticmethod
+            def _vector(text):
+                if "手机" in text or "移动设备" in text:
+                    return [1.0, 0.0, 0.0]
+                return [0.0, 1.0, 0.0]
+
+            def embed_documents(self, texts):
+                return [self._vector(text) for text in texts]
+
+            def embed_query(self, text):
+                return self._vector(text)
+
+        memory = LongTermMemory(
+            embedding_dim=3,
+            embeddings=FakeSemanticEmbeddings(),
+            embedding_id="fake-semantic-v1",
+            score_threshold=0.8,
+        )
+        memory.add_documents_batch(
+            [
+                {"content": "手机保修期限为一年", "source": "warranty.md"},
+                {"content": "咖啡机清洁说明", "source": "coffee.md"},
+            ]
+        )
+
+        results = memory.search("移动设备坏了如何维修")
+        assert len(results) == 1
+        assert results[0]["source"] == "warranty.md"
+        assert results[0]["score"] == pytest.approx(1.0)
+
+    def test_batch_add_calls_embedding_provider_once(self):
+        """批量导入只触发一次文档embedding请求"""
+        from memory.long_term import LongTermMemory
+
+        class CountingEmbeddings:
+            calls = 0
+
+            def embed_documents(self, texts):
+                self.calls += 1
+                return [[1.0, 0.0] for _ in texts]
+
+            def embed_query(self, text):
+                return [1.0, 0.0]
+
+        embeddings = CountingEmbeddings()
+        memory = LongTermMemory(
+            embedding_dim=2,
+            embeddings=embeddings,
+            embedding_id="counting-v1",
+        )
+        memory.add_documents_batch(
+            [{"content": f"文档{i}", "source": f"{i}.md"} for i in range(5)]
+        )
+
+        assert embeddings.calls == 1
+        assert memory.document_count == 5

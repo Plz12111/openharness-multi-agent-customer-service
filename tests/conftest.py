@@ -11,11 +11,15 @@ pytest共享fixtures和mock工具 — 为所有测试模块提供统一的测试
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+
+os.environ.setdefault("EMBEDDING_PROVIDER", "local")
 
 
 # 确保项目根目录在 sys.path 中
@@ -105,10 +109,11 @@ def mock_llm_json(json_content: str = "{}"):
 
 @pytest.fixture
 def mock_llm_knowledge():
-    """模拟知识检索Agent的LLM（query rewrite + rerank + generate answer）"""
+    """模拟知识检索Agent的LLM（rewrite + gate + rerank + answer）"""
     return make_llm_ainvoke_fn([
         "理财产品A年化收益率查询",           # Query rewrite
-        "0,1",                               # Rerank indices
+        '{"answerable":true,"confidence":0.95,"supporting_indices":[0]}',
+        '{"indices":[0,1]}',                 # Rerank indices
         "根据我们的产品信息，理财产品A的年化收益率为3.5%-5.2%。以上信息仅供参考，具体以合同条款为准。",  # Generate answer
     ])
 

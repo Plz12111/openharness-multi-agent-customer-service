@@ -147,6 +147,75 @@ class TestKnowledgeRAGAgent:
         assert result == []
 
     @pytest.mark.asyncio
+    async def test_rerank_can_explicitly_return_empty(self, long_term_memory):
+        mock_llm = MagicMock()
+        response = MagicMock()
+        response.content = '{"indices":[]}'
+        mock_llm.ainvoke = AsyncMock(return_value=response)
+        agent = KnowledgeRAGAgent(mock_llm, long_term_memory)
+
+        result = await agent.rerank_documents(
+            "积分什么时候过期？",
+            [{"content": "退款政策", "source": "refund.md"}],
+        )
+
+        assert result == []
+
+    @pytest.mark.asyncio
+    async def test_answerability_gate_accepts_explicit_support(self, long_term_memory):
+        mock_llm = MagicMock()
+        response = MagicMock()
+        response.content = (
+            '{"answerable":true,"confidence":0.92,'
+            '"supporting_indices":[0],"reason":"明确给出退款时限"}'
+        )
+        mock_llm.ainvoke = AsyncMock(return_value=response)
+        agent = KnowledgeRAGAgent(mock_llm, long_term_memory)
+
+        decision = await agent.check_answerability(
+            "退款多久到账？",
+            [{"content": "退款将在3至5个工作日内到账", "source": "refund.md"}],
+        )
+
+        assert decision.answerable is True
+        assert decision.supporting_indices == (0,)
+
+    @pytest.mark.asyncio
+    async def test_answerability_gate_rejects_missing_fact(self, long_term_memory):
+        mock_llm = MagicMock()
+        response = MagicMock()
+        response.content = (
+            '{"answerable":false,"confidence":0.97,'
+            '"supporting_indices":[],"reason":"文档没有未成年人条件"}'
+        )
+        mock_llm.ainvoke = AsyncMock(return_value=response)
+        agent = KnowledgeRAGAgent(mock_llm, long_term_memory)
+
+        decision = await agent.check_answerability(
+            "未成年人可以开户吗？",
+            [{"content": "开户需要身份证和视频认证", "source": "account.md"}],
+        )
+
+        assert decision.answerable is False
+        assert decision.supporting_indices == ()
+
+    @pytest.mark.asyncio
+    async def test_answerability_gate_fails_closed(self, long_term_memory):
+        mock_llm = MagicMock()
+        response = MagicMock()
+        response.content = "not-json"
+        mock_llm.ainvoke = AsyncMock(return_value=response)
+        agent = KnowledgeRAGAgent(mock_llm, long_term_memory)
+
+        decision = await agent.check_answerability(
+            "任意问题",
+            [{"content": "候选内容", "source": "candidate.md"}],
+        )
+
+        assert decision.answerable is False
+        assert decision.reason == "invalid_gate_response"
+
+    @pytest.mark.asyncio
     async def test_generate_answer_with_context(self, knowledge_rag_agent):
         """基于检索文档生成回答"""
         docs = [
@@ -181,6 +250,41 @@ class TestKnowledgeRAGAgent:
         state = {"messages": [], "sub_results": {}}
         result = await knowledge_rag_agent.process(state)
         assert result == state
+
+    def test_prefilter_combines_scores_and_limits_duplicate_chunks(
+        self, knowledge_rag_agent
+    ):
+        knowledge_rag_agent.rerank_candidate_k = 3
+        knowledge_rag_agent.max_chunks_per_document = 1
+        documents = [
+            {
+                "content": "理财产品收益率说明第一部分",
+                "source": "product.md",
+                "score": 0.9,
+                "metadata": {"document_id": "product"},
+            },
+            {
+                "content": "理财产品收益率说明第二部分",
+                "source": "product.md",
+                "score": 0.89,
+                "metadata": {"document_id": "product"},
+            },
+            {
+                "content": "风险等级与理财收益有关",
+                "source": "risk.md",
+                "score": 0.8,
+                "metadata": {"document_id": "risk"},
+            },
+        ]
+
+        candidates = knowledge_rag_agent.prefilter_documents("理财收益率", documents)
+
+        assert len(candidates) == 2
+        assert {item["metadata"]["document_id"] for item in candidates} == {
+            "product",
+            "risk",
+        }
+        assert all("hybrid_score" in item for item in candidates)
 
 
 # ═══════════════════════════════════════════════════════════

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from services.document_ingestion import IngestedDocument
 
 
 # 为API模块设置路径
@@ -64,6 +65,97 @@ class TestHealthCheck:
         assert data["status"] == "healthy"
         assert data["version"] == "2.0.0"
         assert data["runtime"] == "openharness"
+        assert data["vector_store"]["active"] in {"qdrant", "faiss"}
+
+
+class TestEmbeddingConfiguration:
+    def test_qwen_embeddings_use_dashscope_credentials(self, monkeypatch):
+        import api.main as api_module
+
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "qwen")
+        monkeypatch.setenv("DASHSCOPE_API_KEY", "qwen-key")
+        monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-v4")
+        monkeypatch.setenv("EMBEDDING_DIMENSIONS", "1024")
+        provider = MagicMock()
+        provider.embedding_id = "qwen-api:test"
+        constructor = MagicMock(return_value=provider)
+        monkeypatch.setattr(api_module, "QwenAPIEmbeddings", constructor)
+
+        embeddings, embedding_id = api_module._create_embeddings()
+
+        assert embeddings is provider
+        assert embedding_id == "qwen-api:test"
+        assert constructor.call_args.kwargs["api_key"] == "qwen-key"
+        assert constructor.call_args.kwargs["model"] == "text-embedding-v4"
+        assert constructor.call_args.kwargs["dimensions"] == 1024
+
+    def test_openai_embedding_provider_is_rejected(self, monkeypatch):
+        import api.main as api_module
+
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "openai")
+
+        with pytest.raises(ValueError, match="must be 'qwen' or 'local'"):
+            api_module._create_embeddings()
+
+
+class TestVectorStoreSelection:
+    def test_qdrant_is_default_in_production(self, monkeypatch):
+        import api.main as api_module
+
+        expected_store = MagicMock()
+        monkeypatch.delenv("VECTOR_STORE_TYPE", raising=False)
+        monkeypatch.setenv("DEPLOYMENT_MODE", "production")
+        monkeypatch.setattr(api_module, "embedding_provider", MagicMock())
+        qdrant = MagicMock(return_value=expected_store)
+        monkeypatch.setattr(api_module, "QdrantKnowledgeStore", qdrant)
+
+        store, runtime_status = api_module._create_vector_store()
+
+        assert store is expected_store
+        assert runtime_status["requested"] == "qdrant"
+        assert runtime_status["active"] == "qdrant"
+        assert runtime_status["fallback"] is False
+
+    def test_standalone_falls_back_to_faiss(self, monkeypatch):
+        import api.main as api_module
+
+        expected_store = MagicMock()
+        monkeypatch.setenv("VECTOR_STORE_TYPE", "qdrant")
+        monkeypatch.setenv("DEPLOYMENT_MODE", "standalone")
+        monkeypatch.setattr(api_module, "embedding_provider", MagicMock())
+        monkeypatch.setattr(
+            api_module,
+            "QdrantKnowledgeStore",
+            MagicMock(side_effect=ConnectionError("offline")),
+        )
+        monkeypatch.setattr(
+            api_module,
+            "LongTermMemory",
+            MagicMock(return_value=expected_store),
+        )
+
+        store, runtime_status = api_module._create_vector_store()
+
+        assert store is expected_store
+        assert runtime_status["requested"] == "qdrant"
+        assert runtime_status["active"] == "faiss"
+        assert runtime_status["fallback"] is True
+        assert runtime_status["fallback_reason"] == "qdrant_unavailable"
+
+    def test_production_does_not_silently_fallback(self, monkeypatch):
+        import api.main as api_module
+
+        monkeypatch.setenv("VECTOR_STORE_TYPE", "qdrant")
+        monkeypatch.setenv("DEPLOYMENT_MODE", "production")
+        monkeypatch.setattr(api_module, "embedding_provider", MagicMock())
+        monkeypatch.setattr(
+            api_module,
+            "QdrantKnowledgeStore",
+            MagicMock(side_effect=ConnectionError("offline")),
+        )
+
+        with pytest.raises(ConnectionError, match="offline"):
+            api_module._create_vector_store()
 
 
 # ═══════════════════════════════════════════════════════════
@@ -448,3 +540,73 @@ class TestEdgeCases:
             "user_id": "U001",
         })
         assert response.status_code == 200
+
+
+class TestKnowledgeDocumentApi:
+    """用户知识文档上传和生命周期端点。"""
+
+    def test_upload_document(self, client):
+        import api.main as api_module
+
+        result = IngestedDocument(
+            document_id="doc-123",
+            filename="policy.md",
+            content_type="text/markdown",
+            size_bytes=20,
+            chunk_count=2,
+            uploaded_at="2026-07-30T00:00:00+00:00",
+            checksum="abc123",
+        )
+        api_module.document_ingestion.ingest_upload = AsyncMock(return_value=result)
+
+        response = client.post(
+            "/api/knowledge/documents",
+            data={"user_id": "user-1"},
+            files={"file": ("policy.md", b"# Policy", "text/markdown")},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["document_id"] == "doc-123"
+        api_module.document_ingestion.ingest_upload.assert_awaited_once()
+
+    def test_list_documents(self, client):
+        import api.main as api_module
+
+        api_module.long_term_memory.list_documents = MagicMock(
+            return_value=[
+                {
+                    "document_id": "doc-123",
+                    "filename": "policy.md",
+                    "content_type": "text/markdown",
+                    "size_bytes": 20,
+                    "chunk_count": 2,
+                    "uploaded_at": "2026-07-30T00:00:00+00:00",
+                    "checksum": "abc123",
+                }
+            ]
+        )
+
+        response = client.get(
+            "/api/knowledge/documents", params={"user_id": "user-1"}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["documents"][0]["filename"] == "policy.md"
+
+    def test_delete_document(self, client):
+        import api.main as api_module
+
+        api_module.long_term_memory.delete_document = MagicMock(return_value=2)
+        response = client.delete(
+            "/api/knowledge/documents/doc-123", params={"user_id": "user-1"}
+        )
+        assert response.status_code == 204
+
+    def test_delete_missing_document_returns_404(self, client):
+        import api.main as api_module
+
+        api_module.long_term_memory.delete_document = MagicMock(return_value=0)
+        response = client.delete(
+            "/api/knowledge/documents/missing", params={"user_id": "user-1"}
+        )
+        assert response.status_code == 404
